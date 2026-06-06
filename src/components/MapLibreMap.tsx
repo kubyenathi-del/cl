@@ -80,7 +80,54 @@ interface MapLibreMapProps {
   
   // Store location for delivery tracking
   storePosition?: { lat: number; lng: number };
+
+  // Vehicle type to choose the animated driver icon
+  vehicleType?: 'bicycle' | 'motorbike' | 'car' | 'bus' | 'truck' | string;
 }
+
+// Map a vehicle type to an image in /public/cars
+const vehicleIconMap: Record<string, string> = {
+  bicycle: '/cars/bicycle.png',
+  motorbike: '/cars/motorbike.png',
+  car: '/cars/economy.png',
+  economy: '/cars/economy.png',
+  comfort: '/cars/comfort.png',
+  premium: '/cars/premium.png',
+  xl: '/cars/xl.png',
+  xxl: '/cars/xxl.png',
+  bus: '/cars/xxl.png',
+  truck: '/cars/closed_truck.png',
+  closed_truck: '/cars/closed_truck.png',
+  open_truck: '/cars/open_truck.png',
+  refrigerated_truck: '/cars/refrigerated_truck.png',
+};
+
+const getVehicleIconUrl = (vehicleType?: string): string =>
+  vehicleIconMap[(vehicleType || '').toLowerCase()] || '/cars/economy.png';
+
+// Create the animated driver vehicle marker (replaces the bubble at the polyline start).
+const createVehicleElement = (vehicleType?: string): HTMLElement => {
+  const el = document.createElement('div');
+  el.className = 'maplibre-vehicle-marker';
+  el.innerHTML = `
+    <div class="marker-animate-in" style="
+      width: 48px;
+      height: 48px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      filter: drop-shadow(0 3px 6px rgba(0,0,0,0.35));
+      transition: transform 0.3s ease;
+    ">
+      <img src="${getVehicleIconUrl(vehicleType)}" alt="vehicle" style="
+        width: 44px;
+        height: 44px;
+        object-fit: contain;
+      " />
+    </div>
+  `;
+  return el;
+};
 
 // Custom marker elements with entrance animations
 const createMarkerElement = (type: MapMarker['type'], label?: string): HTMLElement => {
@@ -237,62 +284,56 @@ const createMarkerElement = (type: MapMarker['type'], label?: string): HTMLEleme
   return el;
 };
 
-// Create ETA bubble element — sits as a flag at the START of the polyline.
+// Create ETA bubble element — a round green badge anchored at the START of the
+// (trimmed) polyline, mirroring the reference design.
 const createEtaBubble = (eta: number): HTMLElement => {
   const el = document.createElement('div');
   el.style.cssText = 'position:relative;';
   el.innerHTML = `
-    <div style="
-      background: #5B2EFF;
-      color: white;
-      padding: 4px 10px;
-      border-radius: 50px;
-      font-size: 12px;
-      font-weight: 700;
-      box-shadow: 0 2px 8px rgba(91, 46, 255, 0.35);
-      white-space: nowrap;
-      position: relative;
+    <div class="marker-animate-in" style="
+      width: 56px;
+      height: 56px;
+      background: #1E7A46;
+      border: 3px solid white;
+      border-radius: 50%;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
     ">
-      ${eta} min
-      <div style="
-        position: absolute;
-        bottom: -6px;
-        left: 50%;
-        transform: translateX(-50%);
-        width: 0; height: 0;
-        border-left: 6px solid transparent;
-        border-right: 6px solid transparent;
-        border-top: 6px solid #5B2EFF;
-      "></div>
+      <span style="font-size: 20px; font-weight: 800; color: white;">${eta}</span>
+      <span style="font-size: 11px; font-weight: 600; color: rgba(255,255,255,0.85);">min</span>
     </div>
   `;
   return el;
 };
 
-// Create arrival card element — sits as a flag at the END of the polyline.
+// Create arrival card element — a small white pill anchored at the END of the polyline.
 const createArrivalCard = (arrivalTime: string): HTMLElement => {
   const el = document.createElement('div');
   el.innerHTML = `
-    <div style="
-      background: white;
-      padding: 10px 16px;
-      border-radius: 12px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
-      border-left: 4px solid #5B2EFF;
+    <div class="marker-animate-in" style="
+      background: #5B2EFF;
+      padding: 6px 14px;
+      border-radius: 9999px;
+      box-shadow: 0 4px 12px rgba(91, 46, 255, 0.35);
       position: relative;
       white-space: nowrap;
+      display: flex;
+      align-items: center;
     ">
-      <div style="font-size: 11px; color: #6B7280; margin-bottom: 1px;">Arrive by</div>
-      <div style="font-size: 17px; font-weight: 700; color: #1F2937;">${arrivalTime}</div>
+      <span style="font-size: 13px; font-weight: 700; color: white;">Arrive by ${arrivalTime}</span>
       <div style="
         position: absolute;
-        bottom: -6px;
-        left: 24px;
+        bottom: -5px;
+        left: 50%;
+        transform: translateX(-50%);
         width: 0; height: 0;
-        border-left: 6px solid transparent;
-        border-right: 6px solid transparent;
-        border-top: 6px solid white;
-        filter: drop-shadow(0 2px 2px rgba(0,0,0,0.1));
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-top: 5px solid #5B2EFF;
       "></div>
     </div>
   `;
@@ -310,7 +351,8 @@ export const MapLibreMap: React.FC<MapLibreMapProps> = ({
   onDriverMove,
   className = '',
   fitBounds = true,
-  storePosition
+  storePosition,
+  vehicleType
 }) => {
   const mapContainer = useRef<HTMLDivElement>(null);
   const map = useRef<maplibregl.Map | null>(null);
@@ -477,13 +519,20 @@ export const MapLibreMap: React.FC<MapLibreMapProps> = ({
       
       requestAnimationFrame(animate);
     } else {
-      // Create new driver marker
-      const el = createMarkerElement('driver');
+      // Create new animated vehicle marker (icon based on vehicleType)
+      const el = createVehicleElement(vehicleType);
       driverMarkerRef.current = new maplibregl.Marker({ element: el })
         .setLngLat([driverPosition.lng, driverPosition.lat])
         .addTo(map.current);
     }
-  }, [driverPosition, isMapLoaded, onDriverMove]);
+  }, [driverPosition, isMapLoaded, onDriverMove, vehicleType]);
+
+  // Swap the vehicle icon image when vehicleType changes (without recreating the marker)
+  useEffect(() => {
+    if (!driverMarkerRef.current) return;
+    const img = driverMarkerRef.current.getElement().querySelector('img');
+    if (img) img.setAttribute('src', getVehicleIconUrl(vehicleType));
+  }, [vehicleType]);
 
   // Update ETA bubble
   useEffect(() => {

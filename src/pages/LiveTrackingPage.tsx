@@ -4,10 +4,10 @@ import { Phone, MessageCircle, MapPin, Star, Package, Home, Navigation } from 'l
 import { useNavigate, useLocation } from 'react-router-dom';
 import { db } from '../config/firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { getETA, calculateDistance } from '../utils/etaCalculation';
 import { RatingModal } from '../components/RatingModal';
 import { MapLibreMap, MapMarker } from '../components/MapLibreMap';
 import { listenToDriverLocation } from '../services/trackingService';
+import { trimPolylineFromPosition } from '../utils/polylineUtils';
 
 interface OrderItem {
   name: string;
@@ -141,11 +141,15 @@ export const LiveTrackingPage: React.FC = () => {
   const [driverData, setDriverData] = useState<DriverData | null>(null);
   const [isDriverLoading, setIsDriverLoading] = useState<boolean>(true);
   const [driverLocation, setDriverLocation] = useState<DriverLocation | null>(null);
-  const [eta, setEta] = useState<string>('Calculating...');
   const [statusTitle, setStatusTitle] = useState<string>('Driver is on the way');
   const [statusSubtitle, setStatusSubtitle] = useState<string>('Tracking your delivery');
   const [showRatingModal, setShowRatingModal] = useState<boolean>(false);
-  const [routePolyline, setRoutePolyline] = useState<string | null>(null);
+  const [activePolyline, setActivePolyline] = useState<string | null>(null);
+  const [trimmedPolyline, setTrimmedPolyline] = useState<string | null>(null);
+  const fullPolylineRef = useRef<string | null>(null);
+  const [showRouteOverlay, setShowRouteOverlay] = useState(false);
+  const [etaMinutes, setEtaMinutes] = useState<number | null>(null);
+  const gpsListenerRef = useRef<(() => void) | null>(null);
   const driverListenerRef = useRef<(() => void) | null>(null);
 
   // Listen to order document in real-time
@@ -168,11 +172,6 @@ export const LiveTrackingPage: React.FC = () => {
         // Update driver location from order document
         if (data.driverLocation) {
           setDriverLocation(data.driverLocation);
-        }
-
-        // Read the encoded trip route polyline from the order document
-        if ((data as any).polyline) {
-          setRoutePolyline((data as any).polyline);
         }
 
         // IMPORTANT: Read driver info from the order document's "driverSnapshot" field
@@ -215,30 +214,129 @@ export const LiveTrackingPage: React.FC = () => {
           setIsDriverLoading(false);
         }
 
-        // STRICT CHECK: Handle "arrived" status
-        if (data.status === 'arrived') {
-          setEta(''); // Don't show ETA when arrived
+        const s = (data as any).status;
+        const ds = (data as any).driverStatus;
+
+        // Helper: ensure the RTDB GPS listener is running (animated vehicle + trimming)
+        const driverIdForGps = (data as any).driverId || (data as any).driverSnapshot?.uid;
+        const ensureGpsListener = () => {
+          if (driverIdForGps && !gpsListenerRef.current) {
+            gpsListenerRef.current = listenToDriverLocation(driverIdForGps, (loc) => {
+              setDriverLocation({ lat: loc.lat, lng: loc.lng });
+              if (fullPolylineRef.current) {
+                const trimmed = trimPolylineFromPosition(fullPolylineRef.current, loc.lat, loc.lng);
+                setTrimmedPolyline(trimmed || null);
+              }
+            });
+          }
+        };
+
+        // ── DRIVER ASSIGNED: driver → store/pickup ───────────────────────
+        if (
+          (s === 'driverassigned' || s === 'driver_assigned' || ds === 'assigned') &&
+          s !== 'at_store' && s !== 'picked_up' && s !== 'delivered' && s !== 'completed'
+        ) {
+          // 1. ETA from Firestore driverToPickupEtaMinutes
+          const etaMins = (data as any).driverToPickupEtaMinutes;
+          if (typeof etaMins === 'number') setEtaMinutes(etaMins);
+
+          // 2. Polyline: driverToPickupPolyline
+          const poly = (data as any).driverToPickupPolyline;
+          if (poly && poly !== fullPolylineRef.current) {
+            fullPolylineRef.current = poly;
+            setActivePolyline(poly);
+            setTrimmedPolyline(poly);
+            setShowRouteOverlay(true);
+          }
+
+          // 3. Live GPS for animated vehicle + trimming
+          ensureGpsListener();
         }
 
-        // STRICT CHECK: Handle "completed" status - trigger rating modal
-        if (data.status === 'completed') {
-          setEta('');
-          // Trigger rating modal after a short delay
-          setTimeout(() => {
-            setShowRatingModal(true);
-          }, 1000);
+        // ── AT STORE: hide pickup polyline, vehicle stays ────────────────
+        if (s === 'at_store') {
+          setTrimmedPolyline(null);
+          setActivePolyline(null);
+          fullPolylineRef.current = null;
+          setShowRouteOverlay(false);
+          setEtaMinutes(null);
+          setStatusTitle('Driver arrived at store');
+          setStatusSubtitle('Collecting your items');
         }
 
-        // Handle "cancelled" status - listener will be cleaned up by useEffect cleanup
-        if (data.status === 'cancelled') {
-          setEta('');
+        // ── PICKED UP: driver → destination ──────────────────────────────
+        if (s === 'picked_up') {
+          // 1. New polyline from the "polyline" field
+          const tripPoly = (data as any).polyline;
+          if (tripPoly) {
+            fullPolylineRef.current = tripPoly;
+            setActivePolyline(tripPoly);
+            setTrimmedPolyline(tripPoly);
+            setShowRouteOverlay(true);
+          }
+
+          // 2. ETA from Firestore durationMinutes
+          const dur = (data as any).durationMinutes;
+          if (typeof dur === 'number') setEtaMinutes(dur);
+
+          setStatusTitle('Order picked up');
+          setStatusSubtitle('On the way to you');
+
+          // 3. Ensure GPS listener running
+          ensureGpsListener();
+        }
+
+        // ── DELIVERED ────────────────────────────────────────────────────
+        if (s === 'delivered') {
+          setTrimmedPolyline(null);
+          setActivePolyline(null);
+          fullPolylineRef.current = null;
+          setShowRouteOverlay(false);
+          setEtaMinutes(null);
+          setStatusTitle('Order Delivered');
+          setStatusSubtitle('Enjoy your order');
+          if (gpsListenerRef.current) { gpsListenerRef.current(); gpsListenerRef.current = null; }
+        }
+
+        // ── ARRIVED ──────────────────────────────────────────────────────
+        if (s === 'arrived') {
+          setTrimmedPolyline(null);
+          setShowRouteOverlay(false);
+          setEtaMinutes(null);
+        }
+
+        // ── COMPLETED: clear everything, show rating ─────────────────────
+        if (s === 'completed') {
+          setTrimmedPolyline(null);
+          setActivePolyline(null);
+          fullPolylineRef.current = null;
+          setShowRouteOverlay(false);
+          setEtaMinutes(null);
+          if (gpsListenerRef.current) { gpsListenerRef.current(); gpsListenerRef.current = null; }
+          setTimeout(() => setShowRatingModal(true), 1000);
+        }
+
+        // ── CANCELLED ────────────────────────────────────────────────────
+        if (s === 'cancelled') {
+          setTrimmedPolyline(null);
+          setActivePolyline(null);
+          fullPolylineRef.current = null;
+          setShowRouteOverlay(false);
+          setEtaMinutes(null);
           setStatusTitle('Order Cancelled');
           setStatusSubtitle('This order has been cancelled');
+          if (gpsListenerRef.current) { gpsListenerRef.current(); gpsListenerRef.current = null; }
         }
       }
     });
 
-    return () => unsubscribe();
+    return () => {
+      unsubscribe();
+      if (gpsListenerRef.current) {
+        gpsListenerRef.current();
+        gpsListenerRef.current = null;
+      }
+    };
   }, [orderId]);
 
   // Listen to driver document for real-time location updates ONLY
@@ -270,28 +368,6 @@ export const LiveTrackingPage: React.FC = () => {
       }
     };
   }, [orderData.driverId]);
-
-  // Calculate ETA based on driver location
-  useEffect(() => {
-    if (!driverLocation) return;
-
-    // Determine target location based on order status
-    let targetLat: number;
-    let targetLng: number;
-
-    if (orderData.status === 'on_the_way_to_store' || orderData.status === 'driver_assigned') {
-      // Target is store location
-      targetLat = orderData.storeLocation?.lat || -26.2041;
-      targetLng = orderData.storeLocation?.lng || 28.0473;
-    } else {
-      // Target is destination
-      targetLat = orderData.destinationLocation?.lat || -26.195;
-      targetLng = orderData.destinationLocation?.lng || 28.04;
-    }
-
-    const etaString = getETA(driverLocation.lat, driverLocation.lng, targetLat, targetLng);
-    setEta(etaString);
-  }, [driverLocation, orderData.status, orderData.storeLocation, orderData.destinationLocation]);
 
   const handleCall = () => {
     if (driverData?.phone) {
@@ -345,25 +421,13 @@ export const LiveTrackingPage: React.FC = () => {
     return markers;
   }, [orderData.storeLocation, orderData.destinationLocation, orderData.stops]);
 
-  // Calculate arrival time from ETA string
+  // Calculate arrival time from the Firestore-provided ETA minutes
   const getArrivalTime = useCallback(() => {
-    if (!eta || eta === 'Calculating...') return null;
-    const match = eta.match(/(\d+)/);
-    if (match) {
-      const etaMinutes = parseInt(match[1]);
-      const now = new Date();
-      const arrivalDate = new Date(now.getTime() + etaMinutes * 60000);
-      return arrivalDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
-    }
-    return null;
-  }, [eta]);
-
-  // Extract ETA minutes
-  const getEtaMinutes = useCallback(() => {
-    if (!eta || eta === 'Calculating...') return undefined;
-    const match = eta.match(/(\d+)/);
-    return match ? parseInt(match[1]) : undefined;
-  }, [eta]);
+    if (etaMinutes === null) return null;
+    const now = new Date();
+    const arrivalDate = new Date(now.getTime() + etaMinutes * 60000);
+    return arrivalDate.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+  }, [etaMinutes]);
 
   return (
     <div className="min-h-screen bg-gray-100 relative">
@@ -377,11 +441,12 @@ export const LiveTrackingPage: React.FC = () => {
               : { lat: -26.2041, lng: 28.0473 }}
           zoom={14}
           markers={mapMarkers}
-          polyline={routePolyline ?? undefined}
+          polyline={showRouteOverlay ? (trimmedPolyline ?? undefined) : undefined}
           driverPosition={driverLocation || undefined}
           storePosition={orderData.storeLocation || undefined}
-          pickupEta={getEtaMinutes()}
-          arrivalTime={getArrivalTime() || undefined}
+          vehicleType={(orderData as any)?.vehicleType || driverData?.vehicle?.type || 'car'}
+          pickupEta={showRouteOverlay && etaMinutes !== null ? etaMinutes : undefined}
+          arrivalTime={showRouteOverlay && etaMinutes !== null ? (getArrivalTime() || undefined) : undefined}
           fitBounds={mapMarkers.length > 1}
           className="w-full h-full"
         />
@@ -404,16 +469,18 @@ export const LiveTrackingPage: React.FC = () => {
             {statusTitle}
           </motion.h2>
           <motion.p
-            key={`${statusSubtitle}-${eta}`}
+            key={`${statusSubtitle}-${etaMinutes}`}
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             className="text-gray-600 mt-1"
           >
-            {/* STRICT CHECK: Don't show "Arriving in" for arrived/completed status */}
-            {orderData.status === 'arrived' || orderData.status === 'completed' ? (
+            {orderData.status === 'arrived' || orderData.status === 'completed' || orderData.status === 'delivered' ? (
               statusSubtitle
-            ) : eta ? (
-              <>Arriving in <span className="font-semibold text-[#5B2EFF]">{eta}</span></>
+            ) : etaMinutes !== null ? (
+              <>
+                <span className="font-semibold text-[#5B2EFF]">{etaMinutes} min{etaMinutes !== 1 ? 's' : ''}</span>
+                <span className="text-xs text-gray-400"> away</span>
+              </>
             ) : (
               statusSubtitle
             )}

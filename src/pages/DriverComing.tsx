@@ -13,13 +13,13 @@ import { useFirebaseRide } from '../hooks/useFirebaseRide';
 import { useMessageContext } from '../contexts/MessageContext';
 import { db } from '../config/firebase';
 import { doc, updateDoc, serverTimestamp } from 'firebase/firestore';
-import { listenToDriverLocation, calculateETA } from '../services/trackingService';
+import { listenToDriverLocation } from '../services/trackingService';
+import { trimPolylineFromPosition } from '../utils/polylineUtils';
 import { 
   subscribeToOrder, 
   cancelOrder, 
   Order, 
-  OrderStatus,
-  getStatusDisplayText 
+  OrderStatus
 } from '../services/orderService';
 
 interface DriverComingProps {
@@ -104,7 +104,11 @@ export const DriverComing: React.FC<DriverComingProps> = ({
   const [driverInfo, setDriverInfo] = useState<DriverInfo | null>(null);
   const [isDriverLoading, setIsDriverLoading] = useState<boolean>(true);
   const [rideStatus, setRideStatus] = useState<string>('accepted');
-  const [statusText, setStatusText] = useState('Finding driver...');
+  const [statusText, setStatusText] = useState('');
+  const [activeTripPolyline, setActiveTripPolyline] = useState<string | null>(null);
+  const [trimmedPolyline, setTrimmedPolyline] = useState<string | null>(null);
+  const fullPolylineRef = useRef<string | null>(null);
+  const [showRouteOverlay, setShowRouteOverlay] = useState(false);
   const [showArrivalAlert, setShowArrivalAlert] = useState(false);
   const [hasShownArrivalAlert, setHasShownArrivalAlert] = useState(false);
   const [isMessagePanelOpen, setIsMessagePanelOpen] = useState(false);
@@ -193,62 +197,106 @@ export const DriverComing: React.FC<DriverComingProps> = ({
       }
       // DO NOT query drivers collection directly - driver info must come from order document
 
-      // Show arrival alert
-      if (newStatus === 'arrived' && !hasShownArrivalAlert) {
-        setShowArrivalAlert(true);
-        setHasShownArrivalAlert(true);
-        setStatusText('Your driver has arrived');
-        setTimeout(() => setShowArrivalAlert(false), 5000);
-      }
-
-      // Handle trip in progress (NOT 'started')
-      if (newStatus === 'in_progress') {
-        setStatusText(getStatusDisplayText('in_progress', order.serviceType));
-      }
-
-      // Handle completion - detach listener
-      if (newStatus === 'completed') {
-        if (gpsListenerRef.current) {
-          gpsListenerRef.current();
-          gpsListenerRef.current = null;
-        }
-        setStatusText(getStatusDisplayText('completed', order.serviceType));
-        setTimeout(() => setIsRatingModalOpen(true), 2000);
-        return; // Listener will be cleaned up by useEffect cleanup
-      }
-
-      // Handle cancellation - detach listener
-      if (newStatus === 'cancelled') {
-        if (gpsListenerRef.current) {
-          gpsListenerRef.current();
-          gpsListenerRef.current = null;
-        }
-        setStatusText('Ride cancelled');
-        return; // Listener will be cleaned up by useEffect cleanup
-      }
-
-      // Start GPS listener when driver is assigned
+      // Helper: ensure the RTDB GPS listener is running for the animated vehicle + polyline trimming
       const driverIdForGps = ((order as any).driverSnapshot?.uid || (order as any).driverSnapshot?.id || (order as any).driver?.id);
-      if ((newStatus === 'accepted' || newStatus === 'arriving') && driverIdForGps && !gpsListenerRef.current) {
-        gpsListenerRef.current = listenToDriverLocation(driverIdForGps, (driverLoc) => {
-          const currentStatus = rideStatus;
+      const ensureGpsListener = () => {
+        if (driverIdForGps && !gpsListenerRef.current) {
+          gpsListenerRef.current = listenToDriverLocation(driverIdForGps, (driverLoc) => {
+            // Always move the animated vehicle
+            setDriverLocation({ lat: driverLoc.lat, lng: driverLoc.lng });
+            // Trim the polyline from the current position forward
+            if (fullPolylineRef.current) {
+              const trimmed = trimPolylineFromPosition(fullPolylineRef.current, driverLoc.lat, driverLoc.lng);
+              setTrimmedPolyline(trimmed || null);
+            }
+          });
+        }
+      };
 
-          if (currentStatus === 'accepted' || currentStatus === 'arriving') {
-            const pickupCoords = { 
-              latitude: order.pickup?.lat || -26.2041, 
-              longitude: order.pickup?.lng || 28.0473 
-            };
-            const etaMinutes = calculateETA(driverLoc, pickupCoords);
-            setStatusText(`Arriving in ${etaMinutes} min${etaMinutes !== 1 ? 's' : ''}`);
-          } else if (currentStatus === 'in_progress') {
-            const destinationCoords = { 
-              latitude: order.dropoff?.lat || -26.195, 
-              longitude: order.dropoff?.lng || 28.04 
-            };
-            const etaMinutes = calculateETA(driverLoc, destinationCoords);
-            setStatusText(`On trip - ETA ${etaMinutes} min${etaMinutes !== 1 ? 's' : ''}`);
-          }
-        });
+      // ── ACCEPTED: driver → pickup ──────────────────────────────────────
+      if (newStatus === 'accepted' || newStatus === 'arriving') {
+        // 1. ETA from Firestore driverToPickupEtaMinutes
+        const etaMins = (order as any).driverToPickupEtaMinutes;
+        if (typeof etaMins === 'number') {
+          setStatusText(`${etaMins} min${etaMins !== 1 ? 's' : ''}`);
+        }
+
+        // 2. Polyline: driverToPickupPolyline
+        const poly = (order as any).driverToPickupPolyline;
+        if (poly && poly !== fullPolylineRef.current) {
+          fullPolylineRef.current = poly;
+          setActiveTripPolyline(poly);
+          setTrimmedPolyline(poly);
+          setShowRouteOverlay(true);
+        }
+
+        // 3. Live GPS for animated vehicle + trimming
+        ensureGpsListener();
+      }
+
+      // ── ARRIVED: hide pickup polyline, vehicle stays ───────────────────
+      if (newStatus === 'arrived') {
+        setTrimmedPolyline(null);
+        setActiveTripPolyline(null);
+        fullPolylineRef.current = null;
+        setShowRouteOverlay(false);
+        setStatusText('Your driver has arrived');
+
+        if (!hasShownArrivalAlert) {
+          setShowArrivalAlert(true);
+          setHasShownArrivalAlert(true);
+          setTimeout(() => setShowArrivalAlert(false), 5000);
+        }
+      }
+
+      // ── STARTED: driver → destination ──────────────────────────────────
+      if (newStatus === 'started') {
+        // 1. New polyline from the "polyline" field
+        const tripPoly = (order as any).polyline;
+        if (tripPoly) {
+          fullPolylineRef.current = tripPoly;
+          setActiveTripPolyline(tripPoly);
+          setTrimmedPolyline(tripPoly);
+          setShowRouteOverlay(true);
+        }
+
+        // 2. ETA from Firestore durationMinutes
+        const dur = (order as any).durationMinutes;
+        if (typeof dur === 'number') {
+          setStatusText(`${dur} min${dur !== 1 ? 's' : ''}`);
+        }
+
+        // 3. Ensure GPS listener still running
+        ensureGpsListener();
+      }
+
+      // ── COMPLETED: clear everything, show rating ───────────────────────
+      if (newStatus === 'completed') {
+        setTrimmedPolyline(null);
+        setActiveTripPolyline(null);
+        fullPolylineRef.current = null;
+        setShowRouteOverlay(false);
+        setStatusText('');
+        if (gpsListenerRef.current) {
+          gpsListenerRef.current();
+          gpsListenerRef.current = null;
+        }
+        setTimeout(() => setIsRatingModalOpen(true), 2000);
+        return;
+      }
+
+      // ── CANCELLED ──────────────────────────────────────────────────────
+      if (newStatus === 'cancelled') {
+        setTrimmedPolyline(null);
+        setActiveTripPolyline(null);
+        fullPolylineRef.current = null;
+        setShowRouteOverlay(false);
+        setStatusText('Ride cancelled');
+        if (gpsListenerRef.current) {
+          gpsListenerRef.current();
+          gpsListenerRef.current = null;
+        }
+        return;
       }
     });
 
@@ -264,7 +312,7 @@ export const DriverComing: React.FC<DriverComingProps> = ({
         gpsListenerRef.current = null;
       }
     };
-  }, [orderId, hasShownArrivalAlert, driverInfo, rideStatus]);
+  }, [orderId, hasShownArrivalAlert, driverInfo]);
 
   const handleMessageDriver = async () => {
     setIsMessagePanelOpen(true);
@@ -324,18 +372,10 @@ export const DriverComing: React.FC<DriverComingProps> = ({
   // Build map markers - pickup, dropoff, driver, and stops
   const mapMarkers = useMemo((): MapMarker[] => {
     const markers: MapMarker[] = [];
-    const pickupCoords = orderData?.pickupCoords || firestoreRideData?.pickup;
     const dropCoords = orderData?.destinationCoords || firestoreRideData?.dropoff;
-    
-    if (pickupCoords?.lat && pickupCoords?.lng) {
-      markers.push({
-        id: 'pickup',
-        type: 'pickup',
-        lat: pickupCoords.lat,
-        lng: pickupCoords.lng
-      });
-    }
-    
+
+    // No pickup bubble at the polyline start — the animated vehicle marks that position
+
     if (dropCoords?.lat && dropCoords?.lng) {
       markers.push({
         id: 'dropoff',
@@ -392,9 +432,10 @@ export const DriverComing: React.FC<DriverComingProps> = ({
           zoom={14}
           markers={mapMarkers}
           driverPosition={driverLocation || undefined}
-          polyline={firestoreRideData?.polyline}
-          pickupEta={getEtaMinutes()}
-          arrivalTime={getArrivalTime() || undefined}
+          vehicleType={(firestoreRideData as any)?.vehicleType || (firestoreRideData as any)?.deliveryMode?.type || (orderData as any)?.deliveryMode?.type || 'car'}
+          polyline={showRouteOverlay ? (trimmedPolyline ?? undefined) : undefined}
+          pickupEta={showRouteOverlay ? getEtaMinutes() : undefined}
+          arrivalTime={showRouteOverlay ? (getArrivalTime() || undefined) : undefined}
           fitBounds={mapMarkers.length > 1}
           className="w-full h-full"
         />
@@ -417,7 +458,13 @@ export const DriverComing: React.FC<DriverComingProps> = ({
       <DraggablePanel initialHeight={500} maxHeight={680} minHeight={175}>
         <div className="space-y-6 pb-6">
           <motion.div className="text-center pt-4" initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }}>
-            <h2 className="text-2xl font-bold text-gray-900 mb-2">{statusText}</h2>
+            <h2 className="text-2xl font-bold text-gray-900 mb-2">
+              {statusText
+                ? (rideStatus === 'accepted' || rideStatus === 'arriving' || rideStatus === 'started'
+                    ? `${statusText} away`
+                    : statusText)
+                : ''}
+            </h2>
           </motion.div>
 
           {/* Driver Card - with skeleton loading and slide-up animation */}
@@ -480,7 +527,7 @@ export const DriverComing: React.FC<DriverComingProps> = ({
           {/* Cancel + Message Row */}
           <motion.div className="bg-gray-50 rounded-xl p-4">
             <div className="flex items-center justify-between">
-              {rideStatus !== 'arrived' && rideStatus !== 'in_progress' && (
+              {rideStatus !== 'arrived' && rideStatus !== 'in_progress' && rideStatus !== 'started' && (
                 <button onClick={handleCancelClick} className="text-sm text-red-600 font-medium hover:text-red-700 transition-colors">
                   Cancel ride
                 </button>
@@ -495,7 +542,7 @@ export const DriverComing: React.FC<DriverComingProps> = ({
                   ]
                 }}
                 transition={{ repeat: Infinity, duration: 1, repeatDelay: 4 }}
-                className={`text-sm text-gray-700 text-center ${rideStatus === 'arrived' || rideStatus === 'in_progress' ? 'flex-1 text-left' : 'flex-1'}`}
+                className={`text-sm text-gray-700 text-center ${rideStatus === 'arrived' || rideStatus === 'in_progress' || rideStatus === 'started' ? 'flex-1 text-left' : 'flex-1'}`}
               >
                 Tap the message icon to chat with your driver
               </motion.p>
